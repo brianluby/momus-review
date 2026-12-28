@@ -19,7 +19,9 @@ with concrete evidence, severity, and owner routing.
 
 **0.9.0 is the beta milestone for team testing.** See the
 [release notes](docs/releases/v0.9.0.md) for the expanded review capabilities,
-offline benchmarks and API documentation. Real-history calibration and the
+offline benchmarks and API documentation; [v0.9.1](docs/releases/v0.9.1.md)
+hardens the rollout (installer retries, bounded review requests, an opt-in
+partial-coverage gate). Real-history calibration and the
 comparison benchmark remain acceptance gates for 1.0.0; Jeeves is planned for
 1.1.0. Merge approval stays disabled by default. See the
 [release milestones](docs/roadmap.md#release-milestones) for the remaining work.
@@ -175,10 +177,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }} # the PR head, not the merge commit
           fetch-depth: 0                                 # history for the merge base
           persist-credentials: false
-      - uses: brianluby/momus-review@v0.9.0
+      - uses: brianluby/momus-review@v0.9.1
         with:
           api-key: ${{ secrets.TYPESAFE_API_KEY }}
-          version: v0.9.0
+          version: v0.9.1
 ```
 
 It downloads the prebuilt `momus` for the runner (Linux x64/arm64, macOS

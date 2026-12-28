@@ -60,7 +60,7 @@ requests.
    validation, Apple signing/notarization, attestations and consumer
    verification — without publishing or moving tags. A release is cut only
    after a passing rehearsal and review.
-3. Tag and push: `git tag v0.9.0 && git push origin v0.9.0`. The workflow
+3. Tag and push: `git tag v0.9.1 && git push origin v0.9.1`. The workflow
    refuses a tag that does not match `Cargo.toml`, refuses to overwrite an
    existing release, requires immutable releases, verifies the draft as a
    consumer before publishing, and moves the major tag (`v0`) only after
