@@ -1146,3 +1146,161 @@ async fn invalid_model_severity_preserves_completed_review_without_confidence() 
         "assessment failure must be disclosed: {stderr}"
     );
 }
+
+/// Run `momus review --base base` against a local stub, with extra flags.
+async fn stub_review(dir: &tempfile::TempDir, url: &str, extra: &[&str]) -> Output {
+    let repo = dir.path().to_path_buf();
+    let url = url.to_string();
+    let args: Vec<String> = ["review", "--base", "base"]
+        .iter()
+        .chain(extra.iter())
+        .map(|s| s.to_string())
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_momus"))
+            .args(&args)
+            .current_dir(&repo)
+            .env_remove("TYPESAFE_API_KEY")
+            .env("TYPESAFE_BASE_URL", url)
+            .env("MOMUS_REPORT", repo.join("report.json"))
+            .env("MOMUS_CONCURRENCY", "1")
+            .output()
+            .expect("momus runs")
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_on_partial_exits_nonzero_after_saving_a_partial_report() {
+    let url = stub_server().await;
+    let dir = two_file_branch();
+    let out = stub_review(&dir, &url, &["--fail-on-partial"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("review was partial"), "{stderr}");
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["partial"], true);
+    assert_eq!(
+        report["findings"],
+        serde_json::json!([]),
+        "the coverage gate fails without any finding"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_report_without_fail_on_partial_still_exits_zero() {
+    let url = stub_server().await;
+    let dir = two_file_branch();
+    let out = stub_review(&dir, &url, &[]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit {:?}: {stderr}", out.status.code());
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["partial"], true);
+}
+
+#[test]
+fn complete_report_with_fail_on_partial_exits_zero() {
+    let dir = config_only_branch();
+    fs::write(dir.path().join(".gitignore"), "reviews/\nreport.json\n").unwrap();
+    git(dir.path(), &["add", ".gitignore"]);
+    git(dir.path(), &["commit", "-qm", "ignore review artifacts"]);
+    let out = momus(
+        dir.path(),
+        &["review", "--base", "base", "--allow-empty", "--fail-on-partial"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit {:?}: {stderr}", out.status.code());
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["partial"], false);
+}
+
+/// A stub that answers screening/locate/meta questions so `bug.rs` yields one
+/// blocking finding (severity 3.0), and fails the profile request (400) so the
+/// report is partial.
+async fn blocking_partial_server() -> String {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+
+    let app = Router::new().route(
+        "/v1/systemone",
+        post(|Json(body): Json<Value>| async move {
+            let questions = body["questions"].as_object().cloned().unwrap_or_default();
+            if questions.contains_key("category") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "detail": { "error_type": "max_tokens_exceeded" } })),
+                );
+            }
+            let answers: serde_json::Map<String, Value> = questions
+                .iter()
+                .map(|(id, question)| {
+                    let answer = match question["type"].as_str().unwrap() {
+                        "noul" => json!({ "noul": if id == "correctness" || id == "supported" { 0.95 } else { 0.1 } }),
+                        "score" => json!({ "score": if id == "severity" { 3.0 } else { 1.0 }, "confidence": 0.95 }),
+                        "choice" => {
+                            let criteria = question["criteria"].as_object().unwrap();
+                            let selected = match id.as_str() {
+                                "evidence" => "hunk_1",
+                                "mechanism" => "condition",
+                                "owner" => "maintainer",
+                                _ => criteria
+                                    .keys()
+                                    .find(|key| key.as_str() == "noSuggestion")
+                                    .unwrap_or_else(|| criteria.keys().next().unwrap())
+                                    .as_str(),
+                            };
+                            assert!(criteria.contains_key(selected));
+                            json!({ "choice": selected, "confidence": 0.95 })
+                        }
+                        _ => panic!("unexpected question type"),
+                    };
+                    (id.clone(), answer)
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "model": "stub", "answers": answers })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_finding_on_a_partial_report_fails_with_both_gates() {
+    let url = blocking_partial_server().await;
+    let dir = config_only_branch();
+    fs::write(
+        dir.path().join("bug.rs"),
+        "pub fn accepts(value: i32) -> bool { value < 0 }\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "bug"]);
+    let out = stub_review(
+        &dir,
+        &url,
+        &["--no-refine", "--fail-on-blocking", "--fail-on-partial"],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("review was partial"), "both gates must disclose partial coverage: {stderr}");
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["findings"][0]["action"], "request_changes");
+}

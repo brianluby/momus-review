@@ -229,12 +229,13 @@ pub async fn screen_source_file_indexed(
     })
 }
 
-/// Profiles a source file: role + review priority.
+/// Profiles a source file: role + review priority. No request context is
+/// trimmed here (the file already arrived bounded); drops stay zero.
 pub async fn profile_source_file(
     client: &TypeSafeClient,
     file: &SourceFile,
     screening_probabilities: &Probabilities,
-) -> Result<FileProfile> {
+) -> Result<(FileProfile, ContextDrops)> {
     let state = json!({ "file": file, "screeningProbabilities": screening_probabilities });
     let questions = json!({
         "category": choice(
@@ -251,13 +252,16 @@ pub async fn profile_source_file(
     let (category, category_confidence) = response.choice("category")?;
     let (review_priority, review_priority_confidence) = response.score("reviewPriority")?;
 
-    Ok(FileProfile {
-        file: file.path.to_string(),
-        category,
-        category_confidence,
-        review_priority,
-        review_priority_confidence,
-    })
+    Ok((
+        FileProfile {
+            file: file.path.to_string(),
+            category,
+            category_confidence,
+            review_priority,
+            review_priority_confidence,
+        },
+        ContextDrops::default(),
+    ))
 }
 
 /// Locates, classifies, scores, and routes a signal from a source file.
@@ -267,7 +271,7 @@ pub async fn locate_source_signal(
     client: &TypeSafeClient,
     signal: &Signal<SourceFile>,
     neighbors: &[SourceFile],
-) -> Result<Option<Finding>> {
+) -> Result<(Option<Finding>, ContextDrops)> {
     locate_source_signal_indexed(client, signal, neighbors, None).await
 }
 
@@ -277,12 +281,12 @@ pub async fn locate_source_signal_indexed(
     signal: &Signal<SourceFile>,
     neighbors: &[SourceFile],
     index: Option<&crate::review::index::RepoIndex>,
-) -> Result<Option<Finding>> {
+) -> Result<(Option<Finding>, ContextDrops)> {
     let regions = index
         .map(|i| i.regions(&signal.file, REGION_LINES))
         .unwrap_or_else(|| function_regions(&signal.file.content, &signal.file.path, REGION_LINES));
     if regions.is_empty() {
-        return Ok(None);
+        return Ok((None, ContextDrops::default()));
     }
 
     // 1. Evidence: pick the strongest region.
@@ -321,10 +325,10 @@ pub async fn locate_source_signal_indexed(
         .await?;
     let (selected_id, selected_confidence) = location.choice("evidence")?;
     if selected_id == "noMatch" || selected_confidence < MIN_LOCATION_CONFIDENCE {
-        return Ok(None);
+        return Ok((None, ContextDrops::default()));
     }
     let Some(region) = regions.iter().find(|r| r.id == selected_id) else {
-        return Ok(None);
+        return Ok((None, ContextDrops::default()));
     };
 
     let suspected_concern = json!({
@@ -350,7 +354,7 @@ pub async fn locate_source_signal_indexed(
         .await?;
     let (mechanism, mechanism_confidence) = classification.choice("mechanism")?;
     if mechanism == "noIssue" {
-        return Ok(None);
+        return Ok((None, ContextDrops::default()));
     }
 
     // 3. Severity.
@@ -379,7 +383,7 @@ pub async fn locate_source_signal_indexed(
     if meta::judge(client, signal.dimension, &mechanism, &evidence).await?
         < MIN_META_JUDGE_CONFIDENCE
     {
-        return Ok(None);
+        return Ok((None, ContextDrops::default()));
     }
 
     // 6. Route.
@@ -416,7 +420,7 @@ pub async fn locate_source_signal_indexed(
         Action::Comment
     };
 
-    Ok(Some(Finding {
+    Ok((Some(Finding {
         file: signal.file.path.to_string(),
         line: region.start_line,
         dimension: signal.dimension,
@@ -431,7 +435,7 @@ pub async fn locate_source_signal_indexed(
         action,
         evidence: region.content.clone(),
         ..Default::default()
-    }))
+    }), ContextDrops::default()))
 }
 
 // ---- Helpers ---------------------------------------------------------

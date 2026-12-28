@@ -175,12 +175,15 @@ impl ReviewStrategy for ChangesStrategy {
         &self,
         file: &ChangedFile,
         probabilities: &Probabilities,
-    ) -> Result<FileProfile> {
+    ) -> Result<(FileProfile, crate::review::context::ContextDrops)> {
         judgments::profile_file(&self.client, file, probabilities).await
     }
 
     /// Locate concrete evidence for a threshold signal, or return no finding.
-    async fn locate(&self, signal: &Signal<ChangedFile>) -> Result<Option<Finding>> {
+    async fn locate(
+        &self,
+        signal: &Signal<ChangedFile>,
+    ) -> Result<(Option<Finding>, crate::review::context::ContextDrops)> {
         judgments::locate_signal(&self.client, signal).await
     }
 

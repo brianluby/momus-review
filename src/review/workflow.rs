@@ -448,7 +448,7 @@ pub async fn run_review<S: ReviewStrategy>(
     log(&format!("Profiling {} files...", profile_candidates.len()));
     // Profiles are a triage aid and never gate findings: even the breaker
     // tripping here only costs the profiles, not the review.
-    let profiles: Vec<FileProfile> = match run_stage(
+    let (profiles, profile_drops): (Vec<FileProfile>, Vec<ContextDrops>) = match run_stage(
         profile_candidates,
         concurrency,
         ReviewStage::Profile,
@@ -470,12 +470,12 @@ pub async fn run_review<S: ReviewStrategy>(
     )
     .await
     {
-        Ok(profiles) => profiles,
+        Ok(profiles) => profiles.into_iter().unzip(),
         Err(error) => {
             log(&format!(
                 "Profiling stopped, continuing without profiles: {error:#}"
             ));
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
     let profiled_files = profiles.len();
@@ -507,7 +507,7 @@ pub async fn run_review<S: ReviewStrategy>(
     } else {
         concurrency
     };
-    let located: Vec<Option<Finding>> = run_stage(
+    let located: Vec<(Option<Finding>, ContextDrops)> = run_stage(
         follow_ups,
         locate_concurrency,
         ReviewStage::Locate,
@@ -529,6 +529,8 @@ pub async fn run_review<S: ReviewStrategy>(
     )
     .await?;
 
+    let (located, locate_drops): (Vec<Option<Finding>>, Vec<ContextDrops>) =
+        located.into_iter().unzip();
     let mut findings: Vec<Finding> = located.into_iter().flatten().collect();
     let located_findings = findings.len();
 
@@ -604,6 +606,8 @@ pub async fn run_review<S: ReviewStrategy>(
         .fold(ContextDrops::default(), |acc, screening| {
             acc + screening.dropped
         })
+        + profile_drops.into_iter().fold(ContextDrops::default(), |acc, d| acc + d)
+        + locate_drops.into_iter().fold(ContextDrops::default(), |acc, d| acc + d)
         + findings
             .iter()
             .filter_map(|f| f.test_plan.as_ref())

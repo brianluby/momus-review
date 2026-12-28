@@ -56,6 +56,7 @@ impl std::ops::Add for ContextDrops {
 /// characters, not the JSON keys and escaping around them.
 #[derive(Debug)]
 pub struct ContextBudget {
+    cap: usize,
     remaining: usize,
     /// What this budget could not fit.
     pub drops: ContextDrops,
@@ -73,9 +74,21 @@ impl ContextBudget {
 
     pub fn with_cap(cap: usize) -> Self {
         Self {
+            cap,
             remaining: cap,
             drops: ContextDrops::default(),
         }
+    }
+
+    /// The per-request cap, for callers that open one budget per batch.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Whether `text` fits the remaining budget whole (batching checks this
+    /// before `take`, so a source that fits the cap is never split mid-item).
+    pub fn fits(&self, text: &str) -> bool {
+        text.chars().count() <= self.remaining
     }
 
     /// Returns `text` if it fits the remaining budget, else its fitting
@@ -221,6 +234,16 @@ pub fn select_related_changed_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_reports_whether_text_fits_the_remaining_budget() {
+        let mut budget = ContextBudget::with_cap(6);
+        assert_eq!(budget.cap(), 6);
+        assert!(budget.fits("abcd"));
+        assert_eq!(budget.take("abcd"), "abcd");
+        assert!(budget.fits("ab"));
+        assert!(!budget.fits("abc"));
+    }
 
     #[test]
     fn a_budget_keeps_early_sources_whole_and_trims_the_tail() {

@@ -31,7 +31,6 @@ else
   [ "$VERSION" = latest ] || [ "$tag" = "$VERSION" ] || fail "release tag mismatch"
   jq -e '.draft == false' <<<"$release" >/dev/null || fail "release is a draft"
   dl="$RUNNER_TEMP/momus-dl"
-  rm -rf "$dl" && mkdir -p "$dl"
   patterns=(--pattern "momus-$target.tar.gz" --pattern "momus-$target.tar.gz.sha256")
   if [ "$VERIFY_ATTESTATIONS" = required ]; then
     jq -e '.immutable == true' <<<"$release" >/dev/null || fail "required verification needs an immutable release"
@@ -50,8 +49,18 @@ else
     done
     [[ "$type" = commit && "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "release tag does not resolve to a commit"
   fi
-  # Any download/verification failure aborts. No implicit source fallback.
-  gh release download "$tag" --repo "$RELEASE_REPO" "${patterns[@]}" --dir "$dl"
+  # Retry only the download with fresh staging; verification failures below stay fatal. No implicit source fallback.
+  delay=${MOMUS_DOWNLOAD_RETRY_DELAY:-5}
+  for attempt in 1 2 3; do
+    rm -rf "$dl" && mkdir -p "$dl"
+    if gh release download "$tag" --repo "$RELEASE_REPO" "${patterns[@]}" --dir "$dl"; then
+      break
+    fi
+    [ "$attempt" -lt 3 ] || fail "release download failed after 3 attempts"
+    echo "::warning::release download failed (attempt $attempt); retrying in ${delay}s" >&2
+    sleep "$delay"
+    delay=$((delay * 3))
+  done
   archive="momus-$target.tar.gz"
   expected=$(awk 'NR == 1 {print $1}' "$dl/$archive.sha256")
   actual=$(shasum -a 256 "$dl/$archive" | cut -d' ' -f1)

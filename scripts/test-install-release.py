@@ -30,6 +30,10 @@ if args[0]=='api':
     else: sys.exit(8)
 elif args[:2]==['release','download']:
     if os.environ.get('DOWNLOAD_FAIL'): sys.exit(1)
+    if os.environ.get('DOWNLOAD_FAIL_ONCE'):
+        with open(os.environ['CALLS']) as f:
+            attempts=sum(json.loads(line)[:2]==['release','download'] for line in f)
+        if attempts==1: sys.exit(1)
     dest=pathlib.Path(args[args.index('--dir')+1]); fixture=pathlib.Path(os.environ['FIXTURE'])
     for i,v in enumerate(args):
         if v=='--pattern':
@@ -106,8 +110,18 @@ class InstallerTests(unittest.TestCase):
         download=next(a for a in self.calls() if a[:2]==['release','download']); self.assertEqual(download.count('--pattern'),2)
     def test_missing_bundle_fails_without_execution_or_source_fallback(self):
         (self.fixture/f'momus-{TARGET}.provenance.bundle.json').unlink(); self.assert_rejected()
-    def test_download_failure_fails_closed(self): self.assert_rejected(DOWNLOAD_FAIL='1')
-    def test_checksum_failure_fails_closed(self): self.assert_rejected(TAMPER='1')
+    def test_download_failure_fails_closed(self):
+        self.assert_rejected(DOWNLOAD_FAIL='1',MOMUS_DOWNLOAD_RETRY_DELAY='0')
+        self.assertEqual(sum(a[:2]==['release','download'] for a in self.calls()),3)
+    def test_transient_download_failure_retries_then_succeeds(self):
+        run=self.run_install(DOWNLOAD_FAIL_ONCE='1',MOMUS_DOWNLOAD_RETRY_DELAY='0')
+        self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+        self.assertEqual(sum(a[:2]==['release','download'] for a in self.calls()),2)
+        self.assertIn('::warning::',run.stderr)
+        self.assertTrue((self.base/'executed').exists()); self.assertFalse((self.base/'source-calls').exists())
+    def test_checksum_failure_fails_closed(self):
+        self.assert_rejected(TAMPER='1')
+        self.assertEqual(sum(a[:2]==['release','download'] for a in self.calls()),1)
     def test_attestation_failure_fails_closed(self): self.assert_rejected(REJECT='1')
     def test_mutable_release_rejected(self): self.assert_rejected(MUTABLE='1')
     def test_invalid_policy_rejected(self): self.assert_rejected(VERIFY_ATTESTATIONS='requird')

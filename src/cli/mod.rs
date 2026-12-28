@@ -138,6 +138,10 @@ pub enum Command {
         #[arg(long)]
         fail_on_blocking: bool,
 
+        /// Exit non-zero when the review was partial (skipped work)
+        #[arg(long)]
+        fail_on_partial: bool,
+
         /// Exclude paths matching a gitignore-style glob (repeatable),
         /// e.g. `--exclude 'frontend/src/assets/**'`
         #[arg(long = "exclude", value_name = "GLOB")]
@@ -194,6 +198,10 @@ pub enum Command {
         /// Exit non-zero when any finding requests changes
         #[arg(long)]
         fail_on_blocking: bool,
+
+        /// Exit non-zero when the review was partial (skipped work)
+        #[arg(long)]
+        fail_on_partial: bool,
 
         /// Exclude paths matching a gitignore-style glob (repeatable)
         #[arg(long = "exclude", value_name = "GLOB")]
@@ -252,6 +260,9 @@ pub enum Command {
         sarif: Option<PathBuf>,
         #[arg(long)]
         fail_on_blocking: bool,
+        /// Exit non-zero when the merged review was partial (skipped work)
+        #[arg(long)]
+        fail_on_partial: bool,
         #[arg(long)]
         no_cache: bool,
         #[arg(long)]
@@ -285,6 +296,10 @@ pub enum Command {
         /// Exit non-zero when any finding requests changes (after publishing)
         #[arg(long)]
         fail_on_blocking: bool,
+
+        /// Exit non-zero when the review was partial (skipped work; after publishing)
+        #[arg(long)]
+        fail_on_partial: bool,
 
         /// Read the pull request but post nothing; print what would be posted
         #[arg(long)]
@@ -378,6 +393,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             docs_drift,
             paths,
             fail_on_blocking,
+            fail_on_partial,
             exclude,
             allow_empty,
             base,
@@ -447,6 +463,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             run_mode(
                 paths,
                 fail_on_blocking,
+                fail_on_partial,
                 options,
                 sarif,
                 strategy,
@@ -461,6 +478,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Scan {
             paths,
             fail_on_blocking,
+            fail_on_partial,
             exclude,
             follow_ups,
             sarif,
@@ -490,6 +508,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             run_mode(
                 paths,
                 fail_on_blocking,
+                fail_on_partial,
                 options,
                 sarif,
                 strategy,
@@ -503,6 +522,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             scope,
             sarif,
             fail_on_blocking,
+            fail_on_partial,
             no_cache,
             no_redact,
             exclude,
@@ -529,7 +549,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             attach_default_merge_outcomes(&mut report);
             report.wall_time_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             eprintln!("{}", metrics_summary(&report));
-            persist_report(&report, &scope, sarif.as_ref(), fail_on_blocking)
+            persist_report(
+                &report,
+                &scope,
+                sarif.as_ref(),
+                fail_on_blocking,
+                fail_on_partial,
+            )
         }
         Command::GithubReview {
             auto_approve_policy,
@@ -538,6 +564,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             max_comments,
             event,
             fail_on_blocking,
+            fail_on_partial,
             dry_run,
             sanitized_report,
         } => {
@@ -551,6 +578,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 sanitized_report.map(PathBuf::from),
                 options,
                 fail_on_blocking,
+                fail_on_partial,
                 auto_approve_policy,
                 history,
             )
@@ -584,6 +612,7 @@ async fn github_review(
     sanitized_report: Option<PathBuf>,
     options: PublishOptions,
     fail_on_blocking: bool,
+    fail_on_partial: bool,
     auto_approve_policy: Option<PathBuf>,
     history: Option<PathBuf>,
 ) -> Result<()> {
@@ -694,11 +723,18 @@ async fn github_review(
         );
     }
 
-    if fail_on_blocking
-        && report
-            .findings
-            .iter()
-            .any(|f| f.action == Action::RequestChanges)
+    // The partial diagnostic prints even when the blocking gate also trips;
+    // either gate alone exits 1, after persistence/publication.
+    let partial = fail_on_partial && report.partial;
+    if partial {
+        eprintln!("review was partial: skipped work left coverage incomplete");
+    }
+    if partial
+        || (fail_on_blocking
+            && report
+                .findings
+                .iter()
+                .any(|f| f.action == Action::RequestChanges))
     {
         std::process::exit(1);
     }
@@ -792,6 +828,7 @@ struct ReviewIdentity {
 async fn run_mode<S: ReviewStrategy>(
     paths: Vec<String>,
     fail_on_blocking: bool,
+    fail_on_partial: bool,
     mut options: ReviewOptions,
     sarif: Option<PathBuf>,
     strategy: S,
@@ -860,7 +897,13 @@ async fn run_mode<S: ReviewStrategy>(
     if let Some(path) = sanitized_report {
         write_sanitized_report(&report, &path)?;
     }
-    persist_report(&report, &scopes, sarif.as_ref(), fail_on_blocking)
+    persist_report(
+        &report,
+        &scopes,
+        sarif.as_ref(),
+        fail_on_blocking,
+        fail_on_partial,
+    )
 }
 
 /// Save JSON and final artifacts; partial shards defer history, SARIF and blocking gates.
@@ -869,6 +912,7 @@ fn persist_report(
     scopes: &[PathBuf],
     sarif: Option<&PathBuf>,
     fail_on_blocking: bool,
+    fail_on_partial: bool,
 ) -> Result<()> {
     if report.partial {
         eprintln!(
@@ -903,11 +947,18 @@ fn persist_report(
 
     println!("{}", serde_json::to_string_pretty(&report)?);
 
-    if fail_on_blocking
-        && report
-            .findings
-            .iter()
-            .any(|f| f.action == Action::RequestChanges)
+    // The partial diagnostic prints even when the blocking gate also trips;
+    // either gate alone exits 1, after persistence/publication.
+    let partial = fail_on_partial && report.partial;
+    if partial {
+        eprintln!("review was partial: skipped work left coverage incomplete");
+    }
+    if partial
+        || (fail_on_blocking
+            && report
+                .findings
+                .iter()
+                .any(|f| f.action == Action::RequestChanges))
     {
         std::process::exit(1);
     }
