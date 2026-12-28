@@ -314,7 +314,8 @@ pub struct WorkflowCounts {
     /// Flagged for a human by ensemble disagreement.
     pub needs_human_findings: usize,
     /// Context characters trimmed off (or wholly dropped) because they did
-    /// not fit screening or attached test-plan context (`review::context`).
+    /// not fit a screening, profile, locate, or test-plan request budget
+    /// (`review::context`).
     pub dropped_context_chars: usize,
     /// Context items (unit, base, test, neighbor, region) so trimmed.
     pub dropped_context_items: usize,

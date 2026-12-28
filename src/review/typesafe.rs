@@ -282,6 +282,19 @@ impl TypeSafeClient {
         self
     }
 
+    /// A client aimed at a loopback stub for in-crate tests (no key needed).
+    #[cfg(test)]
+    pub(crate) fn for_test(base_url: &str) -> Self {
+        Self::from_config(ClientConfig {
+            api_key: None,
+            base_url: base_url.to_string(),
+            model: "stub".to_string(),
+            timeout: DEFAULT_TIMEOUT,
+            redact: false,
+        })
+        .unwrap()
+    }
+
     /// Evaluates one `system_one` request: a state plus a map of named
     /// questions. Retries transient failures — connection/timeout errors and
     /// `429`/`529`/`5xx` responses — with backoff.

@@ -10,7 +10,7 @@ use crate::domain::policy::{
     Probabilities, REVIEW_PRIORITY_RUBRIC, ROUTE_SEVERITY, SEVERITY_RUBRIC,
 };
 use crate::domain::report::{Action, ChangedFile, FileProfile, Finding, Hunk};
-use crate::review::context::{self, ContextBudget};
+use crate::review::context::{self, ContextBudget, ContextDrops};
 use crate::review::regions::function_regions;
 use crate::review::typesafe::{
     TypeSafeClient, choice, choice_criteria, mechanism_criteria, noul, score, score_criteria,
@@ -233,13 +233,31 @@ pub async fn screen_file_indexed(
     })
 }
 
-/// Profiles a changed file: category + review priority.
+/// Profiles a changed file: category + review priority. Returns the profile
+/// plus context its budget could not fit (`Screening.dropped` convention).
 pub async fn profile_file(
     client: &TypeSafeClient,
     file: &ChangedFile,
     screening_probabilities: &Probabilities,
-) -> Result<FileProfile> {
-    let state = json!({ "file": file, "screeningProbabilities": screening_probabilities });
+) -> Result<(FileProfile, ContextDrops)> {
+    profile_file_capped(client, file, screening_probabilities, ContextBudget::from_env()?.cap()).await
+}
+
+async fn profile_file_capped(
+    client: &TypeSafeClient,
+    file: &ChangedFile,
+    screening_probabilities: &Probabilities,
+    cap: usize,
+) -> Result<(FileProfile, ContextDrops)> {
+    // Same budget order as screening: the patch under review first, then its
+    // base; whatever does not fit is trimmed and counted, never sent.
+    let mut budget = ContextBudget::with_cap(cap);
+    let unit = ChangedFile {
+        path: file.path.clone(),
+        patch: budget.take(&file.patch),
+        base: budget.take(&file.base),
+    };
+    let state = json!({ "file": unit, "screeningProbabilities": screening_probabilities });
     let questions = json!({
         "category": choice(
             json!({ "question": "Which category best describes file.patch?", "focus": "Primary purpose of the change" }),
@@ -255,13 +273,16 @@ pub async fn profile_file(
     let (category, category_confidence) = response.choice("category")?;
     let (review_priority, review_priority_confidence) = response.score("reviewPriority")?;
 
-    Ok(FileProfile {
-        file: file.path.to_string(),
-        category,
-        category_confidence,
-        review_priority,
-        review_priority_confidence,
-    })
+    Ok((
+        FileProfile {
+            file: file.path.to_string(),
+            category,
+            category_confidence,
+            review_priority,
+            review_priority_confidence,
+        },
+        budget.drops,
+    ))
 }
 
 /// A hunk with more new-side lines than this is split before evidence
@@ -303,64 +324,111 @@ fn candidate_hunks(file: &ChangedFile) -> Vec<Hunk> {
     candidates
 }
 
+/// Split candidates into evidence-selection batches, each under one request
+/// budget. Ids and line numbers stay global across batches; a single hunk
+/// larger than a whole request is trimmed and counted, never sent whole.
+fn evidence_batches(hunks: &[Hunk], cap: usize) -> (Vec<Vec<Hunk>>, ContextDrops) {
+    let mut batches: Vec<Vec<Hunk>> = Vec::new();
+    let mut drops = ContextDrops::default();
+    let mut budget = ContextBudget::with_cap(cap);
+    let mut batch: Vec<Hunk> = Vec::new();
+    for hunk in hunks {
+        if !batch.is_empty() && !budget.fits(&hunk.patch) {
+            batches.push(std::mem::take(&mut batch));
+            drops = drops + budget.drops;
+            budget = ContextBudget::with_cap(cap);
+        }
+        let patch = budget.take(&hunk.patch);
+        batch.push(Hunk {
+            id: hunk.id.clone(),
+            start_line: hunk.start_line,
+            patch,
+        });
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+        drops = drops + budget.drops;
+    }
+    (batches, drops)
+}
+
 /// Locates, classifies, scores, and routes a signals from a changed file.
+/// Also returns the context its evidence and meta-judge budgets could not fit.
 pub async fn locate_signal(
     client: &TypeSafeClient,
     signal: &Signal<ChangedFile>,
-) -> Result<Option<Finding>> {
+) -> Result<(Option<Finding>, ContextDrops)> {
+    locate_signal_capped(client, signal, ContextBudget::from_env()?.cap()).await
+}
+
+async fn locate_signal_capped(
+    client: &TypeSafeClient,
+    signal: &Signal<ChangedFile>,
+    cap: usize,
+) -> Result<(Option<Finding>, ContextDrops)> {
     let hunks = candidate_hunks(&signal.file);
     if hunks.is_empty() {
-        return Ok(None);
+        return Ok((None, ContextDrops::default()));
     }
+    let (batches, mut drops) = evidence_batches(&hunks, cap);
 
     let suspected_concern = json!({
         "dimension": signal.dimension,
         "definition": signal.dimension.definition(),
     });
 
-    // 1. Evidence: pick the strongest hunk.
-    let mut criteria = Map::new();
-    for hunk in &hunks {
+    // 1. Evidence: pick the strongest hunk across budget-sized batches, so
+    //    late-file candidates are never silently unreviewable.
+    let mut best: Option<(&Hunk, f64)> = None;
+    for batch in &batches {
+        let mut criteria = Map::new();
+        for hunk in batch {
+            criteria.insert(
+                hunk.id.clone(),
+                Value::String(format!(
+                    "Candidate beginning at changed-file line {}",
+                    hunk.start_line
+                )),
+            );
+        }
         criteria.insert(
-            hunk.id.clone(),
-            Value::String(format!(
-                "Candidate beginning at changed-file line {}",
-                hunk.start_line
-            )),
+            "noMatch".to_string(),
+            Value::String("No candidate hunk directly supports the suspected concern".to_string()),
         );
+        let location = client
+            .system_one(
+                json!({
+                    "file": signal.file.path.to_string(),
+                    "suspectedConcern": {
+                        "dimension": signal.dimension,
+                        "definition": signal.dimension.definition(),
+                        "screeningProbability": signal.probability,
+                    },
+                    "candidateHunks": batch,
+                }),
+                json!({
+                    "evidence": choice(
+                        json!({
+                            "question": "Which candidate hunk provides the strongest direct evidence for suspectedConcern?",
+                            "fallback": "Select noMatch when no hunk provides sufficient evidence",
+                        }),
+                        Value::Object(criteria),
+                    ),
+                }),
+            )
+            .await?;
+        let (selected_id, selected_confidence) = location.choice("evidence")?;
+        if selected_id == "noMatch" || selected_confidence < MIN_LOCATION_CONFIDENCE {
+            continue;
+        }
+        if best.is_none_or(|(_, confidence)| selected_confidence > confidence)
+            && let Some(hunk) = batch.iter().find(|h| h.id == selected_id)
+        {
+            best = Some((hunk, selected_confidence));
+        }
     }
-    criteria.insert(
-        "noMatch".to_string(),
-        Value::String("No candidate hunk directly supports the suspected concern".to_string()),
-    );
-    let location = client
-        .system_one(
-            json!({
-                "file": signal.file.path.to_string(),
-                "suspectedConcern": {
-                    "dimension": signal.dimension,
-                    "definition": signal.dimension.definition(),
-                    "screeningProbability": signal.probability,
-                },
-                "candidateHunks": hunks,
-            }),
-            json!({
-                "evidence": choice(
-                    json!({
-                        "question": "Which candidate hunk provides the strongest direct evidence for suspectedConcern?",
-                        "fallback": "Select noMatch when no hunk provides sufficient evidence",
-                    }),
-                    Value::Object(criteria),
-                ),
-            }),
-        )
-        .await?;
-    let (selected_id, selected_confidence) = location.choice("evidence")?;
-    if selected_id == "noMatch" || selected_confidence < MIN_LOCATION_CONFIDENCE {
-        return Ok(None);
-    }
-    let Some(hunk) = hunks.iter().find(|h| h.id == selected_id) else {
-        return Ok(None);
+    let Some((hunk, selected_confidence)) = best else {
+        return Ok((None, drops));
     };
 
     // 2. Mechanism: classify the concern (noIssue kills it).
@@ -381,7 +449,7 @@ pub async fn locate_signal(
         .await?;
     let (mechanism, mechanism_confidence) = classification.choice("mechanism")?;
     if mechanism == "noIssue" {
-        return Ok(None);
+        return Ok((None, drops));
     }
 
     // 3. Severity: score the production impact.
@@ -402,12 +470,22 @@ pub async fn locate_signal(
         .await?;
     let (severity, severity_confidence) = impact.score("severity")?;
 
-    // 5. Meta-judge: a second skeptical pass kills unsupported claims.
-    let evidence = json!({ "hunk": hunk, "base": signal.file.base });
+    // 5. Meta-judge: a second skeptical pass kills unsupported claims. The
+    //    hunk takes the budget first, then the base; overflow is counted.
+    let mut meta_budget = ContextBudget::with_cap(cap);
+    let evidence = json!({
+        "hunk": Hunk {
+            id: hunk.id.clone(),
+            start_line: hunk.start_line,
+            patch: meta_budget.take(&hunk.patch),
+        },
+        "base": meta_budget.take(&signal.file.base),
+    });
+    drops = drops + meta_budget.drops;
     if meta::judge(client, signal.dimension, &mechanism, &evidence).await?
         < MIN_META_JUDGE_CONFIDENCE
     {
-        return Ok(None);
+        return Ok((None, drops));
     }
 
     // 6. Route: assign an owner only above the routing threshold.
@@ -444,7 +522,7 @@ pub async fn locate_signal(
         Action::Comment
     };
 
-    Ok(Some(Finding {
+    Ok((Some(Finding {
         file: signal.file.path.to_string(),
         // The first changed line, not the hunk's leading context: what a
         // reader (and a PR review comment) should land on.
@@ -461,7 +539,7 @@ pub async fn locate_signal(
         action,
         evidence: hunk.patch.clone(),
         ..Default::default()
-    }))
+    }), drops))
 }
 #[cfg(test)]
 mod tests {
@@ -476,6 +554,178 @@ mod tests {
             patch: format!("@@ -0,0 +1,{} @@{body}", lines.len()),
             base: String::new(),
         }
+    }
+
+    /// A loopback stub that records request bodies and answers every question
+    /// type; `choice` picks the first non-sentinel criterion, `noul` says 0.9.
+    async fn answering_stub() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use axum::{Json, Router, routing::post};
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = std::sync::Arc::default();
+        let sink = bodies.clone();
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(body): Json<Value>| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().push(body.clone());
+                    let mut answers = Map::new();
+                    for (id, question) in body["questions"].as_object().unwrap() {
+                        let answer = match question["type"].as_str().unwrap() {
+                            "noul" => json!({ "noul": 0.9 }),
+                            "score" => json!({ "score": 1.0, "confidence": 0.9 }),
+                            "choice" => {
+                                let label = question["criteria"]
+                                    .as_object()
+                                    .unwrap()
+                                    .keys()
+                                    .find(|k| {
+                                        !matches!(k.as_str(), "noMatch" | "noIssue" | "noSuggestion")
+                                    })
+                                    .unwrap();
+                                json!({ "choice": label, "confidence": 0.9 })
+                            }
+                            other => panic!("unexpected question type {other}"),
+                        };
+                        answers.insert(id.clone(), answer);
+                    }
+                    Json(json!({ "model": "stub", "answers": answers }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, bodies)
+    }
+
+    fn signal(file: ChangedFile) -> Signal<ChangedFile> {
+        Signal {
+            file,
+            dimension: crate::domain::policy::Dimension::Correctness,
+            probability: 0.9,
+        }
+    }
+
+    /// A profile request trims patch then base under the injected budget and
+    /// reports what it dropped.
+    #[tokio::test]
+    async fn profile_request_is_bounded_and_drops_are_counted() {
+        let (url, bodies) = answering_stub().await;
+        let client = TypeSafeClient::for_test(&url);
+        let file = ChangedFile {
+            path: "src/big.rs".into(),
+            patch: format!("@@ -0,0 +1,1 @@\n+{}", "p".repeat(500)),
+            base: "b".repeat(400),
+        };
+        let (profile, drops) = profile_file_capped(&client, &file, &Probabilities::new(), 300)
+            .await
+            .unwrap();
+        assert_eq!(profile.file, "src/big.rs");
+        let requests = bodies.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let sent = &requests[0]["state"]["file"];
+        assert_eq!(sent["patch"].as_str().unwrap().chars().count(), 300);
+        assert_eq!(sent["base"], "");
+        assert_eq!(
+            drops,
+            ContextDrops {
+                chars: (file.patch.chars().count() - 300) + 400,
+                items: 2,
+            }
+        );
+    }
+
+    /// Candidates beyond one budget go out in several evidence requests with
+    /// their global ids intact; the strongest selection wins across batches.
+    #[tokio::test]
+    async fn overflowing_candidates_are_batched_and_all_considered() {
+        let (url, bodies) = answering_stub().await;
+        let client = TypeSafeClient::for_test(&url);
+        let body: String = (1..=200).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
+        let (finding, drops) =
+            locate_signal_capped(&client, &signal(new_file("deploy.sh", &body)), 1_000)
+                .await
+                .unwrap();
+        let finding = finding.expect("a hunk is selected");
+        assert_eq!(finding.file, "deploy.sh");
+        let requests = bodies.lock().unwrap();
+        let evidence: Vec<&Value> = requests
+            .iter()
+            .filter(|b| b["questions"]["evidence"].is_object())
+            .collect();
+        assert!(evidence.len() > 1, "candidates were batched: {}", evidence.len());
+        let mut ids: Vec<String> = Vec::new();
+        for request in &evidence {
+            let candidates = request["state"]["candidateHunks"].as_array().unwrap();
+            let total: usize = candidates
+                .iter()
+                .map(|h| h["patch"].as_str().unwrap().chars().count())
+                .sum();
+            assert!(total <= 1_000, "batch over budget: {total}");
+            ids.extend(candidates.iter().map(|h| h["id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(ids, ["hunk_1", "hunk_2", "hunk_3"], "every candidate was sent once, in order");
+        assert_eq!(drops, ContextDrops::default(), "batching trims nothing");
+        // The meta-judge's hunk + base share one request budget.
+        let meta = requests
+            .iter()
+            .find(|b| b["questions"]["supported"].is_object())
+            .expect("meta-judge ran");
+        let evidence = &meta["state"]["selectedEvidence"];
+        let total = evidence["hunk"]["patch"].as_str().unwrap().chars().count()
+            + evidence["base"].as_str().unwrap().chars().count();
+        assert!(total <= 1_000, "meta evidence over budget: {total}");
+    }
+
+    /// The meta-judge receives at most one budget of hunk + base; the base
+    /// overflow is counted, and the finding keeps the full hunk as evidence.
+    #[tokio::test]
+    async fn meta_judge_base_is_bounded_and_its_drops_reach_the_finding() {
+        let (url, bodies) = answering_stub().await;
+        let client = TypeSafeClient::for_test(&url);
+        let mut file = new_file("src/a.rs", "fn a() { risky(); }");
+        file.base = "b".repeat(10_000);
+        let hunk_chars = candidate_hunks(&file)[0].patch.chars().count();
+        let (finding, drops) = locate_signal_capped(&client, &signal(file), 1_000)
+            .await
+            .unwrap();
+        let finding = finding.expect("a finding survives the meta-judge");
+        let requests = bodies.lock().unwrap();
+        let meta = requests
+            .iter()
+            .find(|b| b["questions"]["supported"].is_object())
+            .expect("meta-judge ran");
+        let evidence = &meta["state"]["selectedEvidence"];
+        assert_eq!(evidence["hunk"]["patch"].as_str().unwrap().chars().count(), hunk_chars);
+        assert_eq!(
+            evidence["base"].as_str().unwrap().chars().count(),
+            1_000 - hunk_chars
+        );
+        assert_eq!(
+            drops,
+            ContextDrops { chars: 10_000 - (1_000 - hunk_chars), items: 1 }
+        );
+        assert_eq!(finding.evidence.chars().count(), hunk_chars, "finding evidence stays whole");
+    }
+
+    /// A single hunk larger than a whole request is trimmed, never dropped
+    /// silently, and the drop is reported even when no finding survives.
+    #[tokio::test]
+    async fn an_oversized_single_hunk_is_trimmed_and_counted() {
+        let (url, bodies) = answering_stub().await;
+        let client = TypeSafeClient::for_test(&url);
+        let file = new_file("src/a.rs", &"x".repeat(2_000));
+        let total = candidate_hunks(&file)[0].patch.chars().count();
+        let (_, drops) = locate_signal_capped(&client, &signal(file), 500).await.unwrap();
+        assert_eq!(drops.chars, total - 500);
+        assert!(drops.items >= 1);
+        let requests = bodies.lock().unwrap();
+        let evidence = requests
+            .iter()
+            .find(|b| b["questions"]["evidence"].is_object())
+            .unwrap();
+        let sent = evidence["state"]["candidateHunks"][0]["patch"].as_str().unwrap();
+        assert_eq!(sent.chars().count(), 500);
     }
 
     #[test]

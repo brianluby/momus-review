@@ -163,14 +163,19 @@ pub trait ReviewStrategy: Send + Sync {
         file: &Self::File,
         context: &[Self::File],
     ) -> Result<Screening<Self::File>>;
-    /// Produce non-gating file-role and review-priority metadata.
+    /// Produce non-gating file-role and review-priority metadata, plus any
+    /// context its request budget could not fit.
     async fn profile(
         &self,
         file: &Self::File,
         probabilities: &Probabilities,
-    ) -> Result<FileProfile>;
-    /// Locate concrete evidence for one threshold signal, or return no finding.
-    async fn locate(&self, signal: &Signal<Self::File>) -> Result<Option<Finding>>;
+    ) -> Result<(FileProfile, crate::review::context::ContextDrops)>;
+    /// Locate concrete evidence for one threshold signal, or return no
+    /// finding; also reports context its request budgets could not fit.
+    async fn locate(
+        &self,
+        signal: &Signal<Self::File>,
+    ) -> Result<(Option<Finding>, crate::review::context::ContextDrops)>;
     /// Enrich a located finding with a suggested fix and test strategy.
     async fn suggestions(&self, finding: &Finding) -> Result<(Option<String>, Option<String>)>;
 }

@@ -151,12 +151,15 @@ impl ReviewStrategy for CodebaseStrategy {
         &self,
         file: &SourceFile,
         probabilities: &Probabilities,
-    ) -> Result<FileProfile> {
+    ) -> Result<(FileProfile, crate::review::context::ContextDrops)> {
         codebase_judgments::profile_source_file(&self.client, file, probabilities).await
     }
 
     /// Locate concrete evidence for a threshold signal, or return no finding.
-    async fn locate(&self, signal: &Signal<SourceFile>) -> Result<Option<Finding>> {
+    async fn locate(
+        &self,
+        signal: &Signal<SourceFile>,
+    ) -> Result<(Option<Finding>, crate::review::context::ContextDrops)> {
         let neighbors = self.neighbor_files(&signal.file.path);
         codebase_judgments::locate_source_signal_indexed(
             &self.client,

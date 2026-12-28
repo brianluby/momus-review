@@ -53,6 +53,10 @@ inputs:
     description: Fail the step when any finding requests changes (after posting)
     required: false
     default: "true"
+  fail-on-partial:
+    description: Fail the step when the review was partial — skipped requests left coverage incomplete (after posting)
+    required: false
+    default: "false"
   max-comments:
     description: At most this many new inline comments; the rest go in the summary comment
     required: false
@@ -203,9 +207,11 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         MAX_COMMENTS: ${{ inputs.max-comments }}
         FAIL_ON_BLOCKING: ${{ inputs.fail-on-blocking }}
+        FAIL_ON_PARTIAL: ${{ inputs.fail-on-partial }}
       run: |
         args=(github-review --report "$RUNNER_TEMP/momus/report.json" --sanitized-report "$RUNNER_TEMP/momus/report.sanitized.json" --max-comments "$MAX_COMMENTS")
         if [ "$FAIL_ON_BLOCKING" = true ]; then args+=(--fail-on-blocking); fi
+        if [ "$FAIL_ON_PARTIAL" = true ]; then args+=(--fail-on-partial); fi
         momus "${args[@]}"
 
     # The raw report keeps verbatim evidence and can contain hardcoded
