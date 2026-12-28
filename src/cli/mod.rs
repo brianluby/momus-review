@@ -723,24 +723,22 @@ async fn github_review(
         );
     }
 
-    if fail_on_blocking
-        && report
-            .findings
-            .iter()
-            .any(|f| f.action == Action::RequestChanges)
+    // The partial diagnostic prints even when the blocking gate also trips;
+    // either gate alone exits 1, after persistence/publication.
+    let partial = fail_on_partial && report.partial;
+    if partial {
+        eprintln!("review was partial: skipped work left coverage incomplete");
+    }
+    if partial
+        || (fail_on_blocking
+            && report
+                .findings
+                .iter()
+                .any(|f| f.action == Action::RequestChanges))
     {
         std::process::exit(1);
     }
-    fail_if_partial(&report, fail_on_partial);
     Ok(())
-}
-
-/// Coverage gate: a partial report is not evidence of a clean review.
-fn fail_if_partial(report: &ReviewReport, fail_on_partial: bool) {
-    if fail_on_partial && report.partial {
-        eprintln!("review was partial: skipped work left coverage incomplete");
-        std::process::exit(1);
-    }
 }
 
 /// The report with secret values replaced by typed placeholders — the same
@@ -949,15 +947,21 @@ fn persist_report(
 
     println!("{}", serde_json::to_string_pretty(&report)?);
 
-    if fail_on_blocking
-        && report
-            .findings
-            .iter()
-            .any(|f| f.action == Action::RequestChanges)
+    // The partial diagnostic prints even when the blocking gate also trips;
+    // either gate alone exits 1, after persistence/publication.
+    let partial = fail_on_partial && report.partial;
+    if partial {
+        eprintln!("review was partial: skipped work left coverage incomplete");
+    }
+    if partial
+        || (fail_on_blocking
+            && report
+                .findings
+                .iter()
+                .any(|f| f.action == Action::RequestChanges))
     {
         std::process::exit(1);
     }
-    fail_if_partial(report, fail_on_partial);
     Ok(())
 }
 

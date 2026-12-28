@@ -335,7 +335,7 @@ fn evidence_batches(hunks: &[Hunk], cap: usize) -> (Vec<Vec<Hunk>>, ContextDrops
     for hunk in hunks {
         if !batch.is_empty() && !budget.fits(&hunk.patch) {
             batches.push(std::mem::take(&mut batch));
-            drops = drops + budget.drops;
+            drops = drops + std::mem::take(&mut budget.drops);
             budget = ContextBudget::with_cap(cap);
         }
         let patch = budget.take(&hunk.patch);
@@ -379,7 +379,7 @@ async fn locate_signal_capped(
 
     // 1. Evidence: pick the strongest hunk across budget-sized batches, so
     //    late-file candidates are never silently unreviewable.
-    let mut best: Option<(&Hunk, f64)> = None;
+    let mut best: Option<(String, f64)> = None;
     for batch in &batches {
         let mut criteria = Map::new();
         for hunk in batch {
@@ -421,14 +421,27 @@ async fn locate_signal_capped(
         if selected_id == "noMatch" || selected_confidence < MIN_LOCATION_CONFIDENCE {
             continue;
         }
-        if best.is_none_or(|(_, confidence)| selected_confidence > confidence)
-            && let Some(hunk) = batch.iter().find(|h| h.id == selected_id)
+        if best.as_ref().is_none_or(|(_, confidence)| selected_confidence > *confidence)
+            && batch.iter().any(|h| h.id == selected_id)
         {
-            best = Some((hunk, selected_confidence));
+            best = Some((selected_id, selected_confidence));
         }
     }
-    let Some((hunk, selected_confidence)) = best else {
+    let Some((selected_id, selected_confidence)) = best else {
         return Ok((None, drops));
+    };
+    // The original hunk drives published evidence and line anchoring; the
+    // batch's bounded copy serves only request payloads.
+    let hunk = hunks
+        .iter()
+        .find(|h| h.id == selected_id)
+        .expect("selected id came from a batch of these hunks");
+    let request_hunk = Hunk {
+        id: hunk.id.clone(),
+        start_line: hunk.start_line,
+        // Same deterministic trim as the batch copy; its overflow is already
+        // counted in the batching drops.
+        patch: hunk.patch.chars().take(cap).collect(),
     };
 
     // 2. Mechanism: classify the concern (noIssue kills it).
@@ -437,7 +450,7 @@ async fn locate_signal_capped(
             json!({
                 "file": signal.file.path.to_string(),
                 "suspectedConcern": suspected_concern,
-                "selectedEvidence": hunk,
+                "selectedEvidence": request_hunk,
             }),
             json!({
                 "mechanism": choice(
@@ -458,7 +471,7 @@ async fn locate_signal_capped(
             json!({
                 "file": signal.file.path.to_string(),
                 "suspectedConcern": suspected_concern,
-                "selectedEvidence": hunk,
+                "selectedEvidence": request_hunk,
             }),
             json!({
                 "severity": score(
@@ -472,13 +485,13 @@ async fn locate_signal_capped(
 
     // 5. Meta-judge: a second skeptical pass kills unsupported claims. The
     //    hunk takes the budget first, then the base; overflow is counted.
+    // The hunk's trim is already counted in the batching drops; the meta
+    // budget only accounts for the base taking what the hunk left.
     let mut meta_budget = ContextBudget::with_cap(cap);
+    meta_budget.take(&hunk.patch);
+    meta_budget.drops = ContextDrops::default();
     let evidence = json!({
-        "hunk": Hunk {
-            id: hunk.id.clone(),
-            start_line: hunk.start_line,
-            patch: meta_budget.take(&hunk.patch),
-        },
+        "hunk": request_hunk,
         "base": meta_budget.take(&signal.file.base),
     });
     drops = drops + meta_budget.drops;
@@ -501,7 +514,7 @@ async fn locate_signal_capped(
                         "mechanism": mechanism.clone(),
                         "severity": severity,
                     },
-                    "selectedEvidence": hunk,
+                    "selectedEvidence": request_hunk,
                 }),
                 json!({
                     "owner": choice(
@@ -708,17 +721,21 @@ mod tests {
         assert_eq!(finding.evidence.chars().count(), hunk_chars, "finding evidence stays whole");
     }
 
-    /// A single hunk larger than a whole request is trimmed, never dropped
-    /// silently, and the drop is reported even when no finding survives.
+    /// A single hunk larger than a whole request is trimmed in every request
+    /// payload and the trim is counted, but the published finding keeps the
+    /// original full patch as evidence.
     #[tokio::test]
     async fn an_oversized_single_hunk_is_trimmed_and_counted() {
         let (url, bodies) = answering_stub().await;
         let client = TypeSafeClient::for_test(&url);
         let file = new_file("src/a.rs", &"x".repeat(2_000));
-        let total = candidate_hunks(&file)[0].patch.chars().count();
-        let (_, drops) = locate_signal_capped(&client, &signal(file), 500).await.unwrap();
+        let original = candidate_hunks(&file)[0].patch.clone();
+        let total = original.chars().count();
+        let (finding, drops) = locate_signal_capped(&client, &signal(file), 500).await.unwrap();
+        let finding = finding.expect("the trimmed hunk is still selected");
         assert_eq!(drops.chars, total - 500);
         assert!(drops.items >= 1);
+        assert_eq!(finding.evidence, original, "published evidence stays whole");
         let requests = bodies.lock().unwrap();
         let evidence = requests
             .iter()
@@ -726,6 +743,11 @@ mod tests {
             .unwrap();
         let sent = evidence["state"]["candidateHunks"][0]["patch"].as_str().unwrap();
         assert_eq!(sent.chars().count(), 500);
+        for request in requests.iter().filter(|b| b["state"]["selectedEvidence"].is_object()) {
+            let sent = &request["state"]["selectedEvidence"];
+            let patch = sent["patch"].as_str().or_else(|| sent["hunk"]["patch"].as_str()).unwrap();
+            assert!(patch.chars().count() <= 500, "request evidence over cap");
+        }
     }
 
     #[test]

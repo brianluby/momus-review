@@ -1297,6 +1297,7 @@ async fn blocking_finding_on_a_partial_report_fails_with_both_gates() {
     .await;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("review was partial"), "both gates must disclose partial coverage: {stderr}");
 
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.path().join("report.json")).unwrap()).unwrap();
