@@ -62,7 +62,7 @@ jobs:
   # Fixed-command build, test, target SBOM generation/validation and
   # packaging, inside the pinned builder.
   build:
-    uses: brianluby/momus-review/.github/workflows/builder.yml@a5e1f223a75fe565e4ad8f8ea4d4bae84a4fdd97
+    uses: brianluby/momus-review/.github/workflows/builder.yml@8db4fae6f6c2c9691611fead5d187f35043a9724
     permissions:
       contents: read
 
@@ -85,7 +85,7 @@ jobs:
   # and the pinned attestation action.
   attest:
     needs: [build, sign-macos, audit]
-    uses: brianluby/momus-review/.github/workflows/attest.yml@a5e1f223a75fe565e4ad8f8ea4d4bae84a4fdd97
+    uses: brianluby/momus-review/.github/workflows/attest.yml@8db4fae6f6c2c9691611fead5d187f35043a9724
     permissions:
       id-token: write
       attestations: write
@@ -126,7 +126,7 @@ jobs:
               "sbom": {"tool": "cargo-cyclonedx", "spec": "CycloneDX 1.5 JSON",
                        "scope": "momus binary, per-target resolved graph, dev dependencies excluded"},
               "provenance": {"signer_workflow": ".github/workflows/attest.yml",
-                             "signer_digest": "a5e1f223a75fe565e4ad8f8ea4d4bae84a4fdd97",
+                             "signer_digest": "8db4fae6f6c2c9691611fead5d187f35043a9724",
                              "verify_with": "scripts/verify-release.sh",
                              "docs": "docs/slsa.md"},
               "targets": targets,
@@ -172,12 +172,12 @@ jobs:
         run: |
           ls -l dist
           scripts/verify-release.sh --dir dist --source-sha "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
-            --signer-digest a5e1f223a75fe565e4ad8f8ea4d4bae84a4fdd97
+            --signer-digest 8db4fae6f6c2c9691611fead5d187f35043a9724
 
       - name: Reject wrong attestation policies
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/test-attestation-policy.sh dist a5e1f223a75fe565e4ad8f8ea4d4bae84a4fdd97
+        run: scripts/test-attestation-policy.sh dist 8db4fae6f6c2c9691611fead5d187f35043a9724
 
   publish:
     needs: verify
@@ -291,7 +291,7 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/from-draft" --clobber
           scripts/verify-release.sh --dir "$RUNNER_TEMP/from-draft" --source-sha "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
-            --signer-digest a5e1f223a75fe565e4ad8f8ea4d4bae84a4fdd97
+            --signer-digest 8db4fae6f6c2c9691611fead5d187f35043a9724
 
       - name: Publish
         env:
