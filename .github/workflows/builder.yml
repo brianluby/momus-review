@@ -21,6 +21,9 @@ on:
 
 jobs:
   build:
+    # The darwin leg is self-hosted: PR events must not reach vega.
+    # Releases (tag push) and main rehearsals still build all three targets.
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -30,8 +33,10 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+          # GitHub-hosted macOS capacity is unreliable (2026-12 outage);
+          # the darwin target builds on the repo's vega self-hosted runner.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: [self-hosted, vega]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:

@@ -68,7 +68,7 @@ jobs:
 
   sign-macos:
     needs: build
-    uses: brianluby/apple-signing/.github/workflows/sign-macos.yml@bac7bb3123e4a1b1d6f89fc928914a20f21386d6
+    uses: brianluby/apple-signing/.github/workflows/sign-macos.yml@3a1d3e2d90dadea295d8520118fc9bfe5a03b44f
     with:
       artifact-name: momus-aarch64-apple-darwin
       archive-name: momus-aarch64-apple-darwin.tar.gz
@@ -149,7 +149,7 @@ jobs:
   # The signer digest is pinned to the attest.yml commit that signed.
   verify:
     needs: manifest
-    runs-on: macos-15
+    runs-on: [self-hosted, vega]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

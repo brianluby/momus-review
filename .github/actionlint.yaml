@@ -1,3 +1,7 @@
+# The repo's macOS self-hosted runner (vega.local).
+self-hosted-runner:
+  labels:
+    - vega
 # actionlint 1.7.12 predates the job.workflow_* context properties GitHub
 # documents for reusable workflows (the commit and repository of the
 # workflow file that defines the job); review.yml relies on them.
