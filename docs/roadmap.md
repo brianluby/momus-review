@@ -23,7 +23,9 @@ calibration, and staying in the reviewer's workflow.
   acceptance; collection machinery and synthetic fixtures do not close that
   gate. #63's comparative evaluation also remains open.
 - **1.1 — Jeeves while preserving 1.0 contracts:** pursue the deferred Jeeves
-  work (#53/#55/#56/#57) without weakening established CLI/report compatibility,
+  work (#55/#56/#57; research #53 is done — see
+  [research findings](research/jeeves-findings.md)) without weakening
+  established CLI/report compatibility,
   source evidence, uncertainty, privacy or approval boundaries. Benchmark
   holdouts remain evaluation-only rather than tuning or training inputs.
 
